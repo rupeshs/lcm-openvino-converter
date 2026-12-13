@@ -1,0 +1,13 @@
+# Python
+env/
+__pycache__/
+
+# Converted models
+*-openvino/
+models--local--*/
+openvino_model.bin
+openvino_model.xml
+*.safetensors
+
+# Temporary folders of the GUI
+lcm-convert-*/
