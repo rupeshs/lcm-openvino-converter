@@ -1,15 +1,24 @@
-# StableDiffusion Model to LCM OpenVINO converter
+# LCM OpenVINO converter
+
+A simple tool that converts Stable Diffusion models (SD 1.5, SDXL and SSD-1B) to LCM OpenVINO models. LCM (Latent Consistency Model) generates images in only a few steps, and OpenVINO runs the model fast on Intel hardware.
+
+The converted models can be used with:
+
+- [FastSD CPU](https://github.com/rupeshs/fastsdcpu)
+- [Intel OpenVINO AI plugins for GIMP](https://github.com/intel/openvino-ai-plugins-gimp)
+
+## Installation
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run `install.bat`.
 
 It creates a Python 3.11 environment in `env` (uv downloads Python 3.11 if needed) and installs the exact package versions from `requirements.lock.txt`.
 Running it again recreates `env` from scratch.
 
-The versions in `requirements.txt` are the same as in [FastSD CPU](https://github.com/rupeshs/fastsdcpu/blob/main/requirements.txt), so that it can load the converted models. `requirements.lock.txt` is generated from `requirements.txt`. After changing `requirements.txt`, regenerate it with the command shown at the top of the lock file.
-
 ## Convert a model
 
 Run `start-gui.bat`, choose a model and click Convert.
+
+![LCM OpenVINO Converter window](images/gui.png)
 
 The model can be a safetensors file, a local diffusers folder or a Hugging Face model id. The OpenVINO model is saved in the folder you choose.
 
@@ -37,4 +46,3 @@ This bakes LCM-LoRA into the model, replaces the scheduler with LCM and saves th
 `python lcm-convert.py --no-half --model Lykon/dreamshaper-7 --huggingface --name rupeshs/LCM-dreamshaper-7 --upload`
 
 Thanks [Disty0](https://github.com/Disty0) for the conversion script.
-This models can be used with [FastSD CPU](https://github.com/rupeshs/fastsdcpu)
