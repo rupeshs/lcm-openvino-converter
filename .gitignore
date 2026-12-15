@@ -3,7 +3,7 @@ env/
 __pycache__/
 
 # Converted models
-*-openvino/
+*-openvino*/
 models--local--*/
 openvino_model.bin
 openvino_model.xml

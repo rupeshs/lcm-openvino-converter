@@ -1,5 +1,6 @@
 # From https://github.com/vladmandic/automatic/blob/master/cli/lcm-convert.py
 
+import gc
 import os
 import argparse
 from glob import glob
@@ -10,6 +11,37 @@ from diffusers import (
     AutoPipelineForText2Image,
     LCMScheduler,
 )
+from lora import TYPE_SD15, TYPE_SDXL, TYPE_SSD1B, LoraError, check_lora_file, get_lora_file
+
+
+def compress_weights(model_dir, weight_format):
+    """Compresses the UNet and the text encoders of an OpenVINO model to INT8 or INT4.
+
+    INT4 is only for the UNet, the text encoders use INT8. The VAE is small and is not compressed.
+    """
+    import nncf
+    import openvino as ov
+
+    core = ov.Core()
+    for part in ("text_encoder", "text_encoder_2", "unet"):
+        path = os.path.join(model_dir, part, "openvino_model.xml")
+        if not os.path.isfile(path):
+            continue
+        if part == "unet" and weight_format == "int4":
+            # The layer sizes of the UNet can not be divided by the default group size of 128.
+            # Convolution layers do not support INT4, NNCF uses INT8 for them
+            options = {"mode": nncf.CompressWeightsMode.INT4_SYM, "group_size": 64}
+        else:
+            options = {"mode": nncf.CompressWeightsMode.INT8_ASYM}
+        model = nncf.compress_weights(core.read_model(path), **options)
+        new_path = os.path.join(model_dir, part, "compressed.xml")
+        ov.save_model(model, new_path)
+        # The old file is in use until the model is deleted
+        del model
+        gc.collect()
+        for extension in (".bin", ".xml"):
+            os.replace(new_path[:-4] + extension, path[:-4] + extension)
+
 
 parser = argparse.ArgumentParser("lcm_convert")
 parser.add_argument("--name", help="Name of the new LCM model", type=str)
@@ -18,7 +50,15 @@ parser.add_argument(
     help="A model to convert: safetensors file, local diffusers folder or Hugging Face model id (with --huggingface)",
     type=str,
 )
-parser.add_argument("--lora-scale", default=1.0, help="Strenght of the LCM", type=float)
+parser.add_argument(
+    "--distill",
+    choices=["lcm", "dmd2"],
+    default="lcm",
+    help="Few-step LoRA to merge: lcm (default) or dmd2 (SDXL only, non-commercial license)",
+)
+parser.add_argument(
+    "--lora-scale", default=1.0, help="Strength of the LCM or DMD2 LoRA", type=float
+)
 parser.add_argument(
     "--huggingface",
     action="store_true",
@@ -36,13 +76,31 @@ parser.add_argument(
 parser.add_argument("--sdxl", action="store_true", help="Use SDXL models")
 parser.add_argument("--ssd-1b", action="store_true", help="Use SSD-1B models")
 parser.add_argument(
+    "--lora",
+    help="Optional style or character LoRA: safetensors file or Hugging Face id (owner/name or owner/name/file.safetensors)",
+    type=str,
+)
+parser.add_argument(
+    "--lora-strength", default=0.8, help="Strength of the optional LoRA", type=float
+)
+parser.add_argument(
     "--openvino",
     metavar="OUTPUT_DIR",
     help="Also convert the new LCM model to OpenVINO and save it to this folder (implies --no-half)",
     type=str,
 )
+parser.add_argument(
+    "--weight-format",
+    choices=["fp32", "fp16", "int8", "int4"],
+    default="fp32",
+    help="Weight format of the OpenVINO model (default fp32)",
+)
 
 args = parser.parse_args()
+
+if args.distill == "dmd2" and not args.sdxl:
+    # DMD2 has a LoRA only for SDXL base. SSD-1B has a different UNet
+    parser.error("--distill dmd2 is only for SDXL models, add --sdxl")
 
 if args.openvino:
     if args.no_save:
@@ -51,6 +109,15 @@ if args.openvino:
     args.no_half = True
 
 # gui.py shows the lines starting with "==> " as the current step
+if args.lora:
+    print("==> Checking LoRA", flush=True)
+    try:
+        lora_file = get_lora_file(args.lora)
+        model_type = TYPE_SDXL if args.sdxl else TYPE_SSD1B if args.ssd_1b else TYPE_SD15
+        check_lora_file(lora_file, model_type)
+    except LoraError as error:
+        raise SystemExit(f"Error: {error}")
+
 print("==> Loading model", flush=True)
 is_local_folder = os.path.isdir(args.model)
 if args.huggingface or is_local_folder:
@@ -66,16 +133,47 @@ else:
     else:
         pipeline = StableDiffusionPipeline.from_single_file(args.model)
 
-print("==> Adding LCM LoRA", flush=True)
+if args.lora:
+    print("==> Adding LoRA", flush=True)
+    # Loading a LoRA replaces the rules that transformers uses to name the saved weights.
+    # Restore them, otherwise the text encoder is saved with wrong names and loads as random
+    text_encoders = [
+        encoder
+        for encoder in (pipeline.text_encoder, getattr(pipeline, "text_encoder_2", None))
+        if encoder is not None
+    ]
+    name_rules = [getattr(encoder, "_weight_conversions", None) for encoder in text_encoders]
+    try:
+        pipeline.load_lora_weights(
+            os.path.dirname(os.path.abspath(lora_file)), weight_name=os.path.basename(lora_file)
+        )
+    except (ValueError, RuntimeError, KeyError) as error:
+        raise SystemExit(f"Error: The LoRA does not fit this model. {str(error).splitlines()[0]}")
+    if not pipeline.get_list_adapters().get("unet"):
+        raise SystemExit("Error: The LoRA does not fit this model.")
+    pipeline.fuse_lora(lora_scale=args.lora_strength)
+    # Remove the LoRA layers, the fused weights stay
+    pipeline.unload_lora_weights()
+    for encoder, rules in zip(text_encoders, name_rules):
+        encoder._weight_conversions = rules
+
+# DMD2 also uses the LCM scheduler, so the model runs like an LCM model.
+# Use it with 4 steps and guidance scale 1.0 (no CFG)
 pipeline.scheduler = LCMScheduler.from_config(pipeline.scheduler.config)
-if args.sdxl:
-    lcm_lora = "latent-consistency/lcm-lora-sdxl"
-elif args.ssd_1b:
-    lcm_lora = "latent-consistency/lcm-lora-ssd-1b"
+if args.distill == "dmd2":
+    print("==> Adding DMD2 LoRA", flush=True)
+    repo, weight_name = "tianweiy/DMD2", "dmd2_sdxl_4step_lora_fp16.safetensors"
 else:
-    lcm_lora = "latent-consistency/lcm-lora-sdv1-5"
+    print("==> Adding LCM LoRA", flush=True)
+    weight_name = "pytorch_lora_weights.safetensors"
+    if args.sdxl:
+        repo = "latent-consistency/lcm-lora-sdxl"
+    elif args.ssd_1b:
+        repo = "latent-consistency/lcm-lora-ssd-1b"
+    else:
+        repo = "latent-consistency/lcm-lora-sdv1-5"
 # The file name is needed to load the LoRA from the cache when offline
-pipeline.load_lora_weights(lcm_lora, weight_name="pytorch_lora_weights.safetensors")
+pipeline.load_lora_weights(repo, weight_name=weight_name)
 pipeline.fuse_lora(lora_scale=args.lora_scale)
 # Remove the LoRA layers, the fused weights stay. Otherwise they are saved with the model
 pipeline.unload_lora_weights()
@@ -107,6 +205,7 @@ if args.upload:
 if args.openvino:
     print("==> Converting to OpenVINO", flush=True)
     from optimum.exporters.openvino import main_export
+    from optimum.intel import OVConfig
 
     is_sdxl = isinstance(pipeline, StableDiffusionXLPipeline)
     # Free the memory, the exporter loads the saved model again
@@ -115,5 +214,10 @@ if args.openvino:
         save_path,
         output=args.openvino,
         task="stable-diffusion-xl" if is_sdxl else "stable-diffusion",
+        # Without this the exporter compresses large models, such as the SDXL UNet, to INT8
+        ov_config=OVConfig(dtype="fp32" if args.weight_format == "fp32" else "fp16"),
     )
+    if args.weight_format in ("int8", "int4"):
+        print("==> Compressing weights", flush=True)
+        compress_weights(args.openvino, args.weight_format)
     print(f"OpenVINO model saved to {args.openvino}")
