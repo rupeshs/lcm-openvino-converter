@@ -3,6 +3,7 @@
 import gc
 import os
 import argparse
+import shutil
 from glob import glob
 import torch
 from diffusers import (
@@ -12,6 +13,7 @@ from diffusers import (
     LCMScheduler,
 )
 from lora import TYPE_SD15, TYPE_SDXL, TYPE_SSD1B, LoraError, check_lora_file, get_lora_file
+from npu import make_npu_model
 
 
 def compress_weights(model_dir, weight_format):
@@ -92,8 +94,12 @@ parser.add_argument(
 parser.add_argument(
     "--weight-format",
     choices=["fp32", "fp16", "int8", "int4"],
-    default="fp32",
-    help="Weight format of the OpenVINO model (default fp32)",
+    help="Weight format of the OpenVINO model (default fp32, always fp16 with --npu)",
+)
+parser.add_argument(
+    "--npu",
+    action="store_true",
+    help="Make the OpenVINO model for the Intel NPU (SD 1.5 only, 512x512 images)",
 )
 
 args = parser.parse_args()
@@ -101,6 +107,16 @@ args = parser.parse_args()
 if args.distill == "dmd2" and not args.sdxl:
     # DMD2 has a LoRA only for SDXL base. SSD-1B has a different UNet
     parser.error("--distill dmd2 is only for SDXL models, add --sdxl")
+
+if args.npu:
+    if not args.openvino:
+        parser.error("--npu needs --openvino")
+    if args.sdxl or args.ssd_1b:
+        parser.error("--npu is only for SD 1.5 models")
+    if args.weight_format not in (None, "fp16"):
+        parser.error("--npu models always use fp16, remove --weight-format")
+    args.weight_format = "fp16"
+args.weight_format = args.weight_format or "fp32"
 
 if args.openvino:
     if args.no_save:
@@ -132,6 +148,12 @@ else:
         pipeline = StableDiffusionXLPipeline.from_single_file(args.model)
     else:
         pipeline = StableDiffusionPipeline.from_single_file(args.model)
+
+if args.npu:
+    unet_config = pipeline.unet.config
+    # SD 2.x and SDXL have other text sizes, inpainting models have more input channels
+    if unet_config.cross_attention_dim != 768 or unet_config.in_channels != 4:
+        raise SystemExit("Error: Only SD 1.5 text to image models can be converted for the NPU.")
 
 if args.lora:
     print("==> Adding LoRA", flush=True)
@@ -210,9 +232,10 @@ if args.openvino:
     is_sdxl = isinstance(pipeline, StableDiffusionXLPipeline)
     # Free the memory, the exporter loads the saved model again
     del pipeline
+    export_dir = os.path.join(args.openvino, "export-tmp") if args.npu else args.openvino
     main_export(
         save_path,
-        output=args.openvino,
+        output=export_dir,
         task="stable-diffusion-xl" if is_sdxl else "stable-diffusion",
         # Without this the exporter compresses large models, such as the SDXL UNet, to INT8
         ov_config=OVConfig(dtype="fp32" if args.weight_format == "fp32" else "fp16"),
@@ -220,4 +243,9 @@ if args.openvino:
     if args.weight_format in ("int8", "int4"):
         print("==> Compressing weights", flush=True)
         compress_weights(args.openvino, args.weight_format)
+    if args.npu:
+        print("==> Preparing NPU model", flush=True)
+        make_npu_model(export_dir, args.openvino)
+        gc.collect()
+        shutil.rmtree(export_dir)
     print(f"OpenVINO model saved to {args.openvino}")

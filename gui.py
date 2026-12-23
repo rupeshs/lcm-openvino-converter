@@ -55,7 +55,7 @@ DISTILL_LORAS = {
 }
 
 
-def conversion_steps(lora, distill, weight_format):
+def conversion_steps(lora, distill, weight_format, npu):
     """The steps that lcm-convert.py prints."""
     steps = ["Loading model"]
     if lora:
@@ -63,6 +63,8 @@ def conversion_steps(lora, distill, weight_format):
     steps += [f"Adding {DISTILL_LORAS[distill][0]} LoRA", "Saving LCM model", "Converting to OpenVINO"]
     if weight_format in ("int8", "int4"):
         steps.append("Compressing weights")
+    if npu:
+        steps.append("Preparing NPU model")
     return steps
 
 
@@ -72,6 +74,10 @@ WEIGHT_FORMATS = {
     "int8": "About a quarter of the size of FP32, small quality loss",
     "int4": "Smallest files, can lower the image quality",
 }
+
+# FastSD CPU uses its NPU pipeline only if "square" is in the folder name
+NPU_NAME = "square"
+NPU_SUFFIX = "-lcm-square-openvino"
 
 MAX_LINES_PER_POLL = 500
 TERMINAL_CODE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -130,6 +136,20 @@ def find_problem(source, model, model_type, distill, name, save_in):
     return None
 
 
+def find_npu_problem(model_type, weight_format, name):
+    """Returns a message for the user, or None if the model can be made for the NPU."""
+    if model_type != TYPE_SD15:
+        return f"Only SD 1.5 models can be made for the NPU, not {model_type} models."
+    if weight_format != "fp16":
+        return "Models for the NPU use the FP16 weight format.\nSelect FP16."
+    if NPU_NAME not in name.lower():
+        return (
+            f'The name of an NPU model must contain "{NPU_NAME}",\n'
+            "otherwise FastSD CPU can not run it on the NPU."
+        )
+    return None
+
+
 def find_lora_problem(lora, strength, model_type):
     """Returns a message for the user, or None if the LoRA can be used.
 
@@ -161,7 +181,7 @@ class Conversion(threading.Thread):
     into place only when the conversion succeeds and the temporary folder is deleted.
     """
 
-    def __init__(self, source, model, model_type, distill, lora, weight_format, output, events):
+    def __init__(self, source, model, model_type, distill, lora, weight_format, npu, output, events):
         super().__init__(daemon=True)
         self.source = source
         self.model = model
@@ -169,6 +189,7 @@ class Conversion(threading.Thread):
         self.distill = distill
         self.lora = lora  # (file or Hugging Face id, strength) or None
         self.weight_format = weight_format
+        self.npu = npu
         self.output = Path(output)
         self.events = events
         self.process = None
@@ -181,6 +202,8 @@ class Conversion(threading.Thread):
         command += ["--distill", self.distill, "--weight-format", self.weight_format]
         if self.source == SOURCE_HUB:
             command.append("--huggingface")
+        if self.npu:
+            command.append("--npu")
         if self.lora:
             command += ["--lora", self.lora[0], "--lora-strength", self.lora[1]]
         return command
@@ -275,6 +298,7 @@ class App(ttk.Frame):
         self.lora_strength = tk.StringVar(value="0.8")
         self.weight_format = tk.StringVar(value="fp32")
         self.weight_hint = tk.StringVar()
+        self.npu = tk.BooleanVar(value=False)
         self.name = tk.StringVar()
         self.save_in = tk.StringVar(value=str(APP_DIR))
         self.hint = tk.StringVar()
@@ -351,14 +375,24 @@ class App(ttk.Frame):
             row=10, column=1, columnspan=2, sticky="w", pady=(0, 8)
         )
 
-        self.label(11, "New model name")
-        self.entry(11, self.name, columnspan=2)
-        self.label(12, "Save in")
-        self.entry(12, self.save_in)
-        self.button(12, "Browse...", self.browse_save_in)
+        self.label(11, "Intel NPU")
+        npu_check = ttk.Checkbutton(
+            self,
+            text="Make the model for the NPU of Intel Core Ultra (SD 1.5, 512x512 images)",
+            variable=self.npu,
+            command=self.npu_changed,
+        )
+        npu_check.grid(row=11, column=1, columnspan=2, sticky="w", pady=4)
+        self.inputs.append(npu_check)
+
+        self.label(12, "New model name")
+        self.entry(12, self.name, columnspan=2)
+        self.label(13, "Save in")
+        self.entry(13, self.save_in)
+        self.button(13, "Browse...", self.browse_save_in)
 
         actions = ttk.Frame(self)
-        actions.grid(row=13, column=0, columnspan=3, sticky="ew", pady=(20, 12))
+        actions.grid(row=14, column=0, columnspan=3, sticky="ew", pady=(20, 12))
         self.convert_button = ttk.Button(
             actions, text="Convert", style="Big.TButton", command=self.convert
         )
@@ -372,15 +406,15 @@ class App(ttk.Frame):
         )
 
         self.progress = ttk.Progressbar(self, mode="indeterminate")
-        self.progress.grid(row=14, column=0, columnspan=3, sticky="ew")
+        self.progress.grid(row=15, column=0, columnspan=3, sticky="ew")
         # Shown only while converting, keep its space so that the window does not jump
-        self.rowconfigure(14, minsize=self.progress.winfo_reqheight())
+        self.rowconfigure(15, minsize=self.progress.winfo_reqheight())
         self.progress.grid_remove()
         self.status_label = ttk.Label(self, textvariable=self.status, wraplength=560)
-        self.status_label.grid(row=15, column=0, columnspan=3, sticky="w", pady=(8, 4))
+        self.status_label.grid(row=16, column=0, columnspan=3, sticky="w", pady=(8, 4))
 
         self.details_button = ttk.Button(self, text="Show details", command=self.toggle_details)
-        self.details_button.grid(row=16, column=0, sticky="w", pady=(4, 0))
+        self.details_button.grid(row=17, column=0, sticky="w", pady=(4, 0))
         self.details = ttk.Frame(self)
         scrollbar = ttk.Scrollbar(self.details)
         self.log = tk.Text(
@@ -395,7 +429,7 @@ class App(ttk.Frame):
         scrollbar.configure(command=self.log.yview)
         scrollbar.pack(side="right", fill="y")
         self.log.pack(side="left", fill="both", expand=True)
-        self.rowconfigure(17, weight=1)
+        self.rowconfigure(18, weight=1)
 
     def build_lora(self):
         """Shown only if the LoRA option is on."""
@@ -476,7 +510,7 @@ class App(ttk.Frame):
         # FastSD CPU loads a model as SDXL only if "xl" is in the folder name
         if base and self.model_type.get() != TYPE_SD15 and "xl" not in base.lower():
             base += "-sdxl"
-        suffix = DISTILL_LORAS[self.distill.get()][2]
+        suffix = NPU_SUFFIX if self.npu.get() else DISTILL_LORAS[self.distill.get()][2]
         self.auto_name = base + suffix if base else ""
         self.name.set(self.auto_name)
 
@@ -492,6 +526,12 @@ class App(ttk.Frame):
 
     def weight_format_changed(self):
         self.weight_hint.set(WEIGHT_FORMATS[self.weight_format.get()])
+
+    def npu_changed(self):
+        if self.npu.get():
+            self.weight_format.set("fp16")
+            self.weight_format_changed()
+        self.suggest_name()
 
     def model_path(self):
         # Paths copied with "Copy as path" in Explorer are quoted
@@ -531,6 +571,9 @@ class App(ttk.Frame):
         name, save_in = self.name.get().strip(), self.save_in.get().strip().strip('"')
         distill = self.distill.get()
         problem = find_problem(source, model, self.model_type.get(), distill, name, save_in)
+        weight_format, npu = self.weight_format.get(), self.npu.get()
+        if npu:
+            problem = problem or find_npu_problem(self.model_type.get(), weight_format, name)
         lora = None
         if self.use_lora.get():
             lora = (self.lora.get().strip().strip('"'), self.lora_strength.get().strip())
@@ -544,8 +587,7 @@ class App(ttk.Frame):
         self.output = os.path.join(os.path.abspath(save_in), name)
         self.clear_log()
         self.set_running(True)
-        weight_format = self.weight_format.get()
-        self.steps = conversion_steps(lora, distill, weight_format)
+        self.steps = conversion_steps(lora, distill, weight_format, npu)
         self.step = "Starting"
         self.start_time = time.monotonic()
         self.conversion = Conversion(
@@ -555,6 +597,7 @@ class App(ttk.Frame):
             distill,
             lora,
             weight_format,
+            npu,
             self.output,
             self.events,
         )
@@ -651,7 +694,7 @@ class App(ttk.Frame):
 
     def show_details(self, show):
         if show:
-            self.details.grid(row=17, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
+            self.details.grid(row=18, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
             self.root.update_idletasks()
             self.scroll_log()
         else:

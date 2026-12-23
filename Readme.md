@@ -62,6 +62,22 @@ Turn on "Add a style or character LoRA" to merge one LoRA into the model. It can
 
 INT8 and INT4 compress the UNet and the text encoders, the VAE is saved as FP16. INT4 is used only for the linear layers of the UNet, the rest is INT8.
 
+### Intel NPU (SD 1.5 only)
+
+Turn on "Intel NPU" to make a model for the NPU of Intel Core Ultra processors. The NPU can not run dynamic shapes, so the model has fixed sizes:
+
+- 512x512 images, one image at a time
+- FP16 weights
+- no CFG, so the negative prompt is not used
+
+The model is made for the NPU pipeline of FastSD CPU, which has its own folder layout (`unet.xml`, `text_encoder.xml`, `vae_decoder.xml` and `vae_encoder.xml` in one folder). To use it:
+
+1. Keep "square" in the folder name. FastSD CPU uses its NPU pipeline only for these models.
+2. Upload the folder to Hugging Face, for example `hf upload your-name/my-model-lcm-square-openvino my-model-lcm-square-openvino`. The NPU pipeline of FastSD CPU can not load a local folder yet.
+3. Use the model id in FastSD CPU, and start it with `set DEVICE=NPU`.
+
+The first start is slow, because OpenVINO compiles the model for the NPU. Use the latest NPU driver.
+
 ## Convert from the command line
 
 Activate the environment first:
@@ -77,6 +93,7 @@ This bakes LCM-LoRA into the model, replaces the scheduler with LCM and saves th
 - Add `--distill dmd2` (with `--sdxl`) to merge the DMD2 LoRA instead of LCM-LoRA.
 - Add `--lora "path/to/lora.safetensors"` to merge a style or character LoRA, and `--lora-strength` to change its strength (default 0.8).
 - Add `--weight-format` with `fp32` (default), `fp16`, `int8` or `int4` to choose the weight format of the OpenVINO model.
+- Add `--npu` to make an SD 1.5 model for the Intel NPU. The weight format is always `fp16`.
 - The intermediate LCM model is kept in `models--local--my-lcm-model`. You can delete it after the conversion.
 - The LCM or DMD2 LoRA is downloaded from Hugging Face on first use. Safetensors files also need a few small config and tokenizer files from Hugging Face.
 
